@@ -8,13 +8,22 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/openwaldo/waldo/internal/config"
+	"github.com/openwaldo/waldo/internal/corpus"
+	"github.com/openwaldo/waldo/internal/lookaside"
+	"github.com/openwaldo/waldo/internal/record"
+	"github.com/openwaldo/waldo/internal/shard"
+	"github.com/parquet-go/parquet-go"
 	"github.com/openwaldo/waldo/internal/training"
 )
 
@@ -156,5 +165,85 @@ func TestModelForecastRejectsAmbiguousPreflightName(t *testing.T) {
 		if !strings.Contains(stderr.String(), want) {
 			t.Fatalf("stderr missing %q: %s", want, stderr.String())
 		}
+	}
+}
+
+func TestModelForecastPreflightCountsSharedShardPerCorpus(t *testing.T) {
+	// Issue #116: two corpus manifests referencing the same shard with
+	// different local filters must both reach the record partition. The
+	// forecast preflight must count both views, not deduplicate the shard
+	// into a single row set.
+	root := t.TempDir()
+	first := "record from alpha"
+	second := "record from beta"
+	var parquetData bytes.Buffer
+	writer := parquet.NewGenericWriter[shard.Row](&parquetData)
+	if _, err := writer.Write([]shard.Row{
+		{SHA256: record.TextHash(first), Kind: record.KindPretrain, Text: first, Source: "left", License: "CC0-1.0", Tokens: 4},
+		{SHA256: record.TextHash(second), Kind: record.KindPretrain, Text: second, Source: "right", License: "CC0-1.0", Tokens: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	content := parquetData.Bytes()
+	digestArray := sha256.Sum256(content)
+	digest := hex.EncodeToString(digestArray[:])
+	source := filepath.Join(root, "source.parquet")
+	if err := os.WriteFile(source, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCLIFile(t, filepath.Join(root, "index.json"), `{
+  "kind": "index", "schema": 1, "path": "",
+  "entries": [{"name": "corpora", "type": "dir"}]
+}`)
+	for _, name := range []string{"alpha", "beta"} {
+		writeCLIFile(t, filepath.Join(root, "corpora", name, "index.json"), fmt.Sprintf(`{
+  "kind": "index", "schema": 1, "path": "corpora/%s",
+  "entries": [{"name": "%s.json", "type": "manifest"}]
+}`, name, name))
+		writeCLIFile(t, filepath.Join(root, "corpora", name, name+".json"), fmt.Sprintf(`{
+  "kind": "manifest", "schema": 1, "name": "%s", "title": "%s",
+  "description": "Shared-shard fixture.", "license": "CC0-1.0",
+  "sources": [{"name": "source", "source": "Fixture", "url": "https://example.test", "sha256": %q}],
+  "converted_by": {"tool": "test", "version": "1", "profile": "text", "recipe": "test/v1", "tokenizer": "byte"},
+  "shards": [{"url": %q, "sha256": %q, "sources": ["source"], "docs": 2, "tokens": 8, "bytes": %d}]
+}`, name, strings.ToUpper(name), strings.Repeat("a", 64), source, digest, len(content)))
+	}
+	t.Setenv("WALDO_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	if err := config.Save(config.Config{Index: root, Lookaside: config.Lookaside{Scratch: filepath.Join(t.TempDir(), "scratch")}, Model: config.Model{Root: filepath.Join(t.TempDir(), "models"), Backend: "fake"}}); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := resolveIndexArgumentsWithWarning(context.Background(), []string{"corpora/alpha", "corpora/beta"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := corpus.NewLicensePolicy(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := lookaside.DefaultCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bom, err := corpus.BuildBOM(context.Background(), targets, policy, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	materialized, err := corpus.Materialize(context.Background(), bom, cache, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := verifiedTrainingInputs(materialized, bom)
+	if len(inputs) != 2 {
+		t.Fatalf("verifiedTrainingInputs = %d inputs for one shared shard across two corpora, want 2: %+v", len(inputs), inputs)
+	}
+	groups := map[string]bool{}
+	for _, input := range inputs {
+		groups[input.Corpus] = true
+	}
+	if len(groups) != 2 {
+		t.Fatalf("expected two corpus groups on one shared shard, got %v", groups)
 	}
 }

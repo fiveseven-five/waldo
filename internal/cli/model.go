@@ -2545,11 +2545,16 @@ func verifiedTrainingInputs(materialized corpus.Materialized, bom corpus.BOM) []
 	seen := map[string]bool{}
 	var inputs []training.Input
 	for _, object := range materialized.Objects {
-		if seen[object.Shard.SHA256] {
+		corpusGroup := selectedCorpusGroup(object.Shard.Manifest, bom.Paths)
+		// Deduplicate per shard reference, not per shard object: two corpus
+		// selections can pin the same shard content with different local
+		// filters, and both views must reach the record partition.
+		key := object.Shard.SHA256 + "|" + corpusGroup
+		if seen[key] {
 			continue
 		}
-		seen[object.Shard.SHA256] = true
-		inputs = append(inputs, training.Input{Path: object.Path, SHA256: object.Shard.SHA256, Bytes: object.Shard.Bytes, Records: object.Shard.Docs, Corpus: selectedCorpusGroup(object.Shard.Manifest, bom.Paths), RecordFilter: bom.RecordFilter})
+		seen[key] = true
+		inputs = append(inputs, training.Input{Path: object.Path, SHA256: object.Shard.SHA256, Bytes: object.Shard.Bytes, Records: object.Shard.Docs, Corpus: corpusGroup, RecordFilter: bom.RecordFilter})
 	}
 	return inputs
 }
